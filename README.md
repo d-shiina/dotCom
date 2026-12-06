@@ -18,6 +18,11 @@ npm run typecheck
 npm run build
 ```
 
+## 公開
+
+main にpushすると GitHub Actions（`.github/workflows/pages.yml`）でビルドして GitHub Pages に公開する。
+初回だけ、リポジトリの Settings → Pages → Source を「GitHub Actions」にする。
+
 ## 操作
 
 | 操作 | 指 | キーボード・マウス |
