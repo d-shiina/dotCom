@@ -1,4 +1,4 @@
-import { applyOp, captureLayerCels, invertOp } from './document';
+import { applyOp, captureFrameCels, captureLayerCels, invertOp } from './document';
 import type { Doc, Op, OpBody } from './types';
 
 /**
@@ -89,6 +89,7 @@ export class Session {
     const op = { ...body, author: this.author, seq: this.seq, id: `${this.author}:${this.seq}` } as Op;
     // レイヤー削除は、適用直前の中身を積んでおく（取り消しで戻せるように）
     if (op.kind === 'removeLayer') op.cels = captureLayerCels(this.doc, op.layer.id);
+    if (op.kind === 'removeFrame') op.cels = captureFrameCels(this.doc, op.frame.id);
     return op;
   }
 

@@ -1,688 +1,811 @@
+import { suggestAa } from '../color/aa';
 import { diagnose } from '../color/diagnose';
-import { hex, parseHex } from '../color/oklab';
+import { hex, labToLch, lchToRgbClamped, parseHex, rgbToOklab, type Lch } from '../color/oklab';
 import { defaultRampOptions, generateRamp, type RampOptions } from '../color/ramp';
-import { createDoc, deserializeDoc, getCel, newId, serializeDoc, type DocJson } from '../core/document';
-import { Session } from '../core/session';
-import { line, pushPixelPerfect, type Point } from '../core/stroke';
-import { celKey, TRANSPARENT, type Doc, type Id, type PixelChange } from '../core/types';
-import { Renderer, type Preview, type View } from '../render/renderer';
-import { defaultPalette } from './defaults';
+import { celKey } from '../core/types';
+import { animationGif, framePng, pickFile, projectBlob, readImage, readProject, saveBlob, spriteSheetPng } from '../io/project';
+import { drawCelThumb } from '../render/renderer';
+import { CanvasView } from './canvas-view';
+import { button, dialog, el, onSecondary, toast } from './dom';
+import { Editor, type Tool } from './editor';
+import { icon, type IconName } from './icons';
 
-type Tool = 'pen' | 'eraser' | 'fill' | 'picker';
+const TOOLS: { id: Tool; label: string; icon: IconName; key: string }[] = [
+  { id: 'pencil', label: 'ペン', icon: 'pencil', key: 'B' },
+  { id: 'eraser', label: '消しゴム', icon: 'eraser', key: 'E' },
+  { id: 'fill', label: '塗りつぶし', icon: 'fill', key: 'G' },
+  { id: 'shade', label: '陰影ブラシ', icon: 'shade', key: 'D' },
+  { id: 'line', label: '直線', icon: 'line', key: 'L' },
+  { id: 'rect', label: '四角', icon: 'rect', key: 'U' },
+  { id: 'ellipse', label: '楕円', icon: 'ellipse', key: 'O' },
+  { id: 'select', label: '選択', icon: 'select', key: 'M' },
+  { id: 'picker', label: 'スポイト', icon: 'picker', key: 'I' },
+];
 
-const STORAGE_DOC = 'dotcom.doc';
-const STORAGE_AUTHOR = 'dotcom.author';
+const isMac = /Mac|iPhone|iPad/.test(navigator.platform);
+const MOD = isMac ? '⌘' : 'Ctrl+';
 
-const TOOL_LABELS: Record<Tool, string> = { pen: 'ペン', eraser: '消しゴム', fill: '塗り', picker: 'スポイト' };
-
-interface PointerInfo {
-  x: number;
-  y: number;
-  sx: number;
-  sy: number;
-}
-
-function loadAuthor(): string {
-  try {
-    let a = localStorage.getItem(STORAGE_AUTHOR);
-    if (!a) {
-      a = newId().slice(0, 8);
-      localStorage.setItem(STORAGE_AUTHOR, a);
-    }
-    return a;
-  } catch {
-    return newId().slice(0, 8);
-  }
-}
-
-function loadDoc(): Doc {
-  try {
-    const raw = localStorage.getItem(STORAGE_DOC);
-    if (raw) return deserializeDoc(JSON.parse(raw) as DocJson);
-  } catch {
-    /* 壊れていたら新規 */
-  }
-  return createDoc(32, 32, defaultPalette());
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  attrs: Record<string, string> = {},
-  ...children: (Node | string)[]
-): HTMLElementTagNameMap[K] {
-  const e = document.createElement(tag);
-  for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
-  e.append(...children);
-  return e;
-}
+type ToggleKey = 'showGrid' | 'onion' | 'precise' | 'pixelPerfect' | 'timelineOpen';
 
 export class App {
-  private session: Session;
-  private renderer: Renderer;
-  private canvas: HTMLCanvasElement;
-  private view: View = { zoom: 8, ox: 0, oy: 0 };
-  private tool: Tool = 'pen';
-  /** パレットのスロット（0始まり） */
-  private colorSlot = 6;
-  private layerId: Id;
-  private frameId: Id;
-  private pixelPerfect = true;
-  private showGrid = true;
+  private ed = new Editor();
+  private canvas: CanvasView;
+  private root: HTMLElement;
+  private parts: Record<'top' | 'tools' | 'opts' | 'side' | 'time' | 'strip', HTMLElement>;
+  private sheetOpen = false;
   private rampOpts: RampOptions = { ...defaultRampOptions };
-
-  private pointers = new Map<number, PointerInfo>();
-  private stroke?: { path: Point[]; preview: Map<number, number>; last: Point };
-  private gesture?: { maxPointers: number; start: number; moved: boolean; dist: number; cx: number; cy: number };
-  private saveTimer = 0;
-  private sheet: HTMLElement;
-  private sheetName = '';
+  private zoomLabel = el('span', { class: 'zoom-label', 'aria-live': 'polite' }, '');
+  private swatchEls: HTMLElement[] = [];
 
   constructor(root: HTMLElement) {
-    const doc = loadDoc();
-    this.session = new Session(doc, loadAuthor());
-    this.layerId = doc.layers[doc.layers.length - 1].id;
-    this.frameId = doc.frames[0].id;
-
-    root.innerHTML = '';
-    this.canvas = el('canvas', { class: 'stage' });
-    this.sheet = el('div', { class: 'sheet', hidden: '' });
-    root.append(
-      el('header', { class: 'toolbar', id: 'toolbar' }),
-      el('main', { class: 'stage-wrap' }, this.canvas),
-      this.sheet,
-      el('footer', { class: 'bottombar', id: 'bottombar' }),
-    );
-    this.renderer = new Renderer(this.canvas);
-
-    this.session.subscribe(() => {
-      this.ensureValid();
-      this.redraw();
-      this.renderChrome();
-      this.scheduleSave();
-    });
-    this.bindCanvas();
-    this.bindKeys();
-    // シートの開閉などで表示領域が変わったら描き直す（中央は保つ）
-    let lastSize = { w: 0, h: 0 };
-    new ResizeObserver(() => {
-      const w = this.canvas.clientWidth;
-      const h = this.canvas.clientHeight;
-      if (lastSize.w) {
-        this.view.ox += (w - lastSize.w) / 2;
-        this.view.oy += (h - lastSize.h) / 2;
-      }
-      lastSize = { w, h };
-      this.redraw();
-    }).observe(this.canvas);
-    this.renderChrome();
-    requestAnimationFrame(() => {
-      this.fit();
-      this.redraw();
-    });
-  }
-
-  private get doc(): Doc {
-    return this.session.doc;
-  }
-
-  // ---------- 描画 ----------
-
-  private redraw(): void {
-    const preview: Preview | undefined = this.stroke ? { layerId: this.layerId, pixels: this.stroke.preview } : undefined;
-    this.renderer.composite(this.doc, this.frameId, preview);
-    this.renderer.draw(this.doc, this.view, this.showGrid);
-  }
-
-  private fit(): void {
-    const w = this.canvas.clientWidth;
-    const h = this.canvas.clientHeight;
-    const zoom = Math.max(1, Math.floor(Math.min(w / this.doc.width, h / this.doc.height) * 0.9));
-    this.view = { zoom, ox: (w - this.doc.width * zoom) / 2, oy: (h - this.doc.height * zoom) / 2 };
-  }
-
-  private toDocPoint(clientX: number, clientY: number): Point {
-    const r = this.canvas.getBoundingClientRect();
-    return [Math.floor((clientX - r.left - this.view.ox) / this.view.zoom), Math.floor((clientY - r.top - this.view.oy) / this.view.zoom)];
-  }
-
-  private zoomAt(sx: number, sy: number, zoom: number): void {
-    const z = Math.min(64, Math.max(1, zoom));
-    const k = z / this.view.zoom;
-    this.view = { zoom: z, ox: sx - (sx - this.view.ox) * k, oy: sy - (sy - this.view.oy) * k };
-  }
-
-  // ---------- 入力 ----------
-
-  private bindCanvas(): void {
-    const c = this.canvas;
-    c.addEventListener('pointerdown', (e) => {
-      c.setPointerCapture(e.pointerId);
-      this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY });
-      const n = this.pointers.size;
-      const panButton = e.pointerType === 'mouse' && (e.button === 1 || e.button === 2);
-      if (n >= 2 || panButton) {
-        // 2本目の指が来たら描きかけを捨ててジェスチャーへ
-        this.stroke = undefined;
-        if (!this.gesture) this.gesture = { maxPointers: n, start: performance.now(), moved: false, dist: 0, cx: 0, cy: 0 };
-        this.gesture.maxPointers = Math.max(this.gesture.maxPointers, panButton ? 1 : n);
-        this.resetGestureAnchor();
-        this.redraw();
-        return;
-      }
-      if (this.gesture) return;
-      this.beginTool(this.toDocPoint(e.clientX, e.clientY));
-    });
-
-    c.addEventListener('pointermove', (e) => {
-      const p = this.pointers.get(e.pointerId);
-      if (!p) return;
-      p.x = e.clientX;
-      p.y = e.clientY;
-      if (this.gesture) {
-        this.updateGesture();
-        return;
-      }
-      if (this.stroke) {
-        // 1フレームに複数の入力が来る端末（Apple Pencilなど）向けに取りこぼしを拾う
-        const events = e.getCoalescedEvents?.() ?? [e];
-        for (const ev of events) this.extendStroke(this.toDocPoint(ev.clientX, ev.clientY));
-        this.redraw();
-      }
-    });
-
-    const end = (e: PointerEvent) => {
-      if (!this.pointers.delete(e.pointerId)) return;
-      if (this.gesture) {
-        if (this.pointers.size === 0) {
-          const g = this.gesture;
-          this.gesture = undefined;
-          const quick = performance.now() - g.start < 300 && !g.moved;
-          if (quick && g.maxPointers === 2) this.session.undo();
-          else if (quick && g.maxPointers === 3) this.session.redo();
-        } else {
-          this.resetGestureAnchor();
-        }
-        return;
-      }
-      if (this.stroke) this.commitStroke();
+    this.root = root;
+    this.canvas = new CanvasView(this.ed);
+    this.canvas.onZoom = (z) => (this.zoomLabel.textContent = `${z * 100}%`);
+    this.parts = {
+      top: el('header', { class: 'topbar' }),
+      tools: el('nav', { class: 'tools', 'aria-label': 'ツール' }),
+      opts: el('div', { class: 'options' }),
+      side: el('aside', { class: 'side', 'aria-label': '色' }),
+      time: el('section', { class: 'timeline', 'aria-label': 'タイムライン' }),
+      strip: el('div', { class: 'strip' }),
     };
-    c.addEventListener('pointerup', end);
-    c.addEventListener('pointercancel', (e) => {
-      this.stroke = undefined;
-      end(e);
-      this.redraw();
-    });
-    c.addEventListener('contextmenu', (e) => e.preventDefault());
-    c.addEventListener(
-      'wheel',
-      (e) => {
-        e.preventDefault();
-        const r = c.getBoundingClientRect();
-        if (e.ctrlKey || e.metaKey || Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-          this.zoomAt(e.clientX - r.left, e.clientY - r.top, this.view.zoom * Math.exp(-e.deltaY * 0.002));
-        } else {
-          this.view.ox -= e.deltaX;
-          this.view.oy -= e.deltaY;
-        }
-        this.redraw();
-      },
-      { passive: false },
+    root.replaceChildren(
+      this.parts.top,
+      this.parts.tools,
+      this.parts.opts,
+      el('main', { class: 'stage-wrap' }, this.canvas.el),
+      this.parts.side,
+      this.parts.time,
+      this.parts.strip,
     );
-  }
-
-  private gestureCenter(): { cx: number; cy: number; dist: number } {
-    const ps = [...this.pointers.values()];
-    const cx = ps.reduce((s, p) => s + p.x, 0) / ps.length;
-    const cy = ps.reduce((s, p) => s + p.y, 0) / ps.length;
-    const dist = ps.length >= 2 ? Math.hypot(ps[0].x - ps[1].x, ps[0].y - ps[1].y) : 0;
-    return { cx, cy, dist };
-  }
-
-  private resetGestureAnchor(): void {
-    if (!this.gesture) return;
-    Object.assign(this.gesture, this.gestureCenter());
-  }
-
-  private updateGesture(): void {
-    const g = this.gesture!;
-    const { cx, cy, dist } = this.gestureCenter();
-    const r = this.canvas.getBoundingClientRect();
-    if (Math.hypot(cx - g.cx, cy - g.cy) > 6 || Math.abs(dist - g.dist) > 6) g.moved = true;
-    if (!g.moved) return;
-    this.view.ox += cx - g.cx;
-    this.view.oy += cy - g.cy;
-    if (g.dist > 0 && dist > 0) this.zoomAt(cx - r.left, cy - r.top, this.view.zoom * (dist / g.dist));
-    g.cx = cx;
-    g.cy = cy;
-    g.dist = dist;
-    this.redraw();
-  }
-
-  private bindKeys(): void {
-    window.addEventListener('keydown', (e) => {
-      if ((e.target as HTMLElement).closest('input, textarea')) return;
-      const mod = e.ctrlKey || e.metaKey;
-      if (mod && e.key.toLowerCase() === 'z') {
-        e.preventDefault();
-        if (e.shiftKey) this.session.redo();
-        else this.session.undo();
-        return;
-      }
-      if (mod && e.key.toLowerCase() === 'y') {
-        e.preventDefault();
-        this.session.redo();
-        return;
-      }
-      if (mod) return;
-      const map: Record<string, Tool> = { b: 'pen', e: 'eraser', g: 'fill', i: 'picker' };
-      const t = map[e.key.toLowerCase()];
-      if (t) {
-        this.tool = t;
-        this.renderChrome();
-      }
+    this.ed.subscribe((kind) => {
+      if (kind !== 'view') this.render();
     });
+    this.bindKeys();
+    this.render();
+  }
+
+  private render(): void {
+    this.root.classList.toggle('sheet-open', this.sheetOpen);
+    this.root.classList.toggle('timeline-closed', !this.ed.timelineOpen);
+    this.renderTop();
+    this.renderTools();
+    this.renderOptions();
+    this.renderSide();
+    this.renderTimeline();
+    this.renderStrip();
+  }
+
+  private toggle(key: ToggleKey): void {
+    this.ed[key] = !this.ed[key];
+    this.ed.emit('ui');
+    this.canvas.invalidate();
+  }
+
+  // ---------- 上のバー ----------
+
+  private renderTop(): void {
+    const ed = this.ed;
+    this.zoomLabel.textContent = `${this.canvas.zoom * 100}%`;
+    const minus = button({ label: '縮小', iconOnly: true, className: 'text-btn', onClick: () => this.canvas.zoomBy(0.5) });
+    minus.textContent = '−';
+    const plus = button({ label: '拡大', iconOnly: true, className: 'text-btn', onClick: () => this.canvas.zoomBy(2) });
+    plus.textContent = '+';
+    this.parts.top.replaceChildren(
+      button({ label: 'ファイル', icon: 'menu', iconOnly: true, className: 'file-btn', onClick: (e) => this.fileMenu(e.currentTarget as HTMLElement) }),
+      el('h1', { class: 'logo' }, 'dotCom'),
+      el('span', { class: 'doc-size' }, `${ed.doc.width}×${ed.doc.height}`),
+      el('span', { class: 'spacer' }),
+      button({ label: '取り消し', icon: 'undo', iconOnly: true, shortcut: `${MOD}Z・2本指タップ`, disabled: !ed.session.canUndo, onClick: () => ed.undo() }),
+      button({ label: 'やり直し', icon: 'redo', iconOnly: true, shortcut: `${MOD}Shift+Z・3本指タップ`, disabled: !ed.session.canRedo, onClick: () => ed.redo() }),
+      el('span', { class: 'sep' }),
+      el('div', { class: 'zoom' }, minus, this.zoomLabel, plus),
+      button({ label: '全体を表示', icon: 'fit', iconOnly: true, shortcut: '0', onClick: () => this.canvas.fit() }),
+      button({ label: 'グリッド', icon: 'grid', iconOnly: true, active: ed.showGrid, shortcut: `${MOD}'`, onClick: () => this.toggle('showGrid') }),
+      button({ label: 'オニオンスキン（前後のフレームを薄く表示）', icon: 'onion', iconOnly: true, active: ed.onion, shortcut: 'F3', onClick: () => this.toggle('onion') }),
+      button({ label: '精密タッチ（指より上に描く）', icon: 'finger', iconOnly: true, active: ed.precise, className: 'touch-only', onClick: () => this.toggle('precise') }),
+    );
   }
 
   // ---------- ツール ----------
 
-  private activeCel(): Uint8Array {
-    return getCel(this.doc, this.layerId, this.frameId);
-  }
-
-  private inBounds([x, y]: Point): boolean {
-    return x >= 0 && y >= 0 && x < this.doc.width && y < this.doc.height;
-  }
-
-  private beginTool(p: Point): void {
-    if (this.tool === 'picker') {
-      this.pick(p);
-      return;
-    }
-    if (this.tool === 'fill') {
-      this.fill(p);
-      return;
-    }
-    this.stroke = { path: [], preview: new Map(), last: p };
-    this.extendStroke(p, true);
-    this.redraw();
-  }
-
-  private extendStroke(p: Point, first = false): void {
-    const s = this.stroke!;
-    const pts = first ? [p] : line(s.last[0], s.last[1], p[0], p[1]).slice(1);
-    s.last = p;
-    const value = this.tool === 'eraser' ? TRANSPARENT : this.colorSlot + 1;
-    for (const q of pts) {
-      if (this.pixelPerfect && this.tool === 'pen') pushPixelPerfect(s.path, q);
-      else s.path.push(q);
-    }
-    // 角を抜いた結果に合わせてプレビューを作り直す（末尾数点だけで十分だが単純さを優先）
-    s.preview.clear();
-    for (const q of s.path) if (this.inBounds(q)) s.preview.set(q[1] * this.doc.width + q[0], value);
-  }
-
-  private commitStroke(): void {
-    const s = this.stroke!;
-    this.stroke = undefined;
-    const cel = this.activeCel();
-    const changes: PixelChange[] = [];
-    for (const [i, after] of s.preview) {
-      const before = cel[i];
-      if (before !== after) changes.push([i % this.doc.width, Math.floor(i / this.doc.width), before, after]);
-    }
-    if (changes.length) this.session.commit({ kind: 'setPixels', layerId: this.layerId, frameId: this.frameId, changes });
-    else this.redraw();
-  }
-
-  private fill([x, y]: Point): void {
-    if (!this.inBounds([x, y])) return;
-    const { width: w, height: h } = this.doc;
-    const cel = this.activeCel();
-    const target = cel[y * w + x];
-    const value = this.colorSlot + 1;
-    if (target === value) return;
-    const seen = new Uint8Array(w * h);
-    const stack = [y * w + x];
-    const changes: PixelChange[] = [];
-    while (stack.length) {
-      const i = stack.pop()!;
-      if (seen[i] || cel[i] !== target) continue;
-      seen[i] = 1;
-      const px = i % w;
-      const py = (i - px) / w;
-      changes.push([px, py, target, value]);
-      if (px > 0) stack.push(i - 1);
-      if (px < w - 1) stack.push(i + 1);
-      if (py > 0) stack.push(i - w);
-      if (py < h - 1) stack.push(i + w);
-    }
-    this.session.commit({ kind: 'setPixels', layerId: this.layerId, frameId: this.frameId, changes });
-  }
-
-  private pick([x, y]: Point): void {
-    if (!this.inBounds([x, y])) return;
-    const i = y * this.doc.width + x;
-    for (let li = this.doc.layers.length - 1; li >= 0; li--) {
-      const layer = this.doc.layers[li];
-      if (!layer.visible) continue;
-      const v = this.doc.cels.get(celKey(layer.id, this.frameId))?.[i] ?? TRANSPARENT;
-      if (v !== TRANSPARENT) {
-        this.colorSlot = v - 1;
-        this.tool = 'pen';
-        this.renderChrome();
-        return;
-      }
-    }
-  }
-
-  // ---------- 保存・書き出し ----------
-
-  private scheduleSave(): void {
-    clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => {
-      try {
-        localStorage.setItem(STORAGE_DOC, JSON.stringify(serializeDoc(this.doc)));
-      } catch {
-        /* 容量オーバーなどは無視（試作） */
-      }
-    }, 400);
-  }
-
-  private async exportPng(scale: number): Promise<void> {
-    this.renderer.composite(this.doc, this.frameId);
-    const src = this.renderer.canvas;
-    const out = document.createElement('canvas');
-    out.width = src.width * scale;
-    out.height = src.height * scale;
-    const ctx = out.getContext('2d')!;
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(src, 0, 0, out.width, out.height);
-    const blob = await new Promise<Blob | null>((r) => out.toBlob(r, 'image/png'));
-    if (!blob) return;
-    const file = new File([blob], `dotcom-x${scale}.png`, { type: 'image/png' });
-    // iPhoneでは共有シートから「画像を保存」できる
-    if (navigator.canShare?.({ files: [file] })) {
-      try {
-        await navigator.share({ files: [file] });
-        return;
-      } catch {
-        /* キャンセル時はダウンロードにフォールバックしない */
-        return;
-      }
-    }
-    const a = el('a', { href: URL.createObjectURL(blob), download: file.name });
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  }
-
-  private newDocument(): void {
-    const size = prompt('キャンバスサイズ（例: 32 または 64x48）', `${this.doc.width}x${this.doc.height}`);
-    if (!size) return;
-    const m = /^(\d+)(?:\s*[x×]\s*(\d+))?$/.exec(size.trim());
-    if (!m) return;
-    const w = Math.min(512, Math.max(1, +m[1]));
-    const h = Math.min(512, Math.max(1, +(m[2] ?? m[1])));
-    const doc = createDoc(w, h, this.doc.palette);
-    try {
-      localStorage.setItem(STORAGE_DOC, JSON.stringify(serializeDoc(doc)));
-    } catch {
-      /* noop */
-    }
-    location.reload();
-  }
-
-  // ---------- UI ----------
-
-  private renderChrome(): void {
-    this.renderToolbar();
-    this.renderBottom();
-    if (this.sheetName) this.renderSheet();
-  }
-
-  private button(label: string, onClick: () => void, opts: { active?: boolean; disabled?: boolean; title?: string } = {}): HTMLButtonElement {
-    const b = el('button', { type: 'button', title: opts.title ?? label }, label);
-    if (opts.active) b.classList.add('active');
-    if (opts.disabled) b.disabled = true;
-    b.addEventListener('click', onClick);
-    return b;
-  }
-
-  private renderToolbar(): void {
-    const bar = document.getElementById('toolbar')!;
-    bar.replaceChildren(
-      this.button('↶', () => this.session.undo(), { disabled: !this.session.canUndo, title: '取り消し（2本指タップ）' }),
-      this.button('↷', () => this.session.redo(), { disabled: !this.session.canRedo, title: 'やり直し（3本指タップ）' }),
-      el('span', { class: 'sep' }),
-      ...(Object.keys(TOOL_LABELS) as Tool[]).map((t) =>
-        this.button(TOOL_LABELS[t], () => {
-          this.tool = t;
-          this.renderChrome();
-        }, { active: this.tool === t }),
+  private renderTools(): void {
+    this.parts.tools.replaceChildren(
+      ...TOOLS.map((t) =>
+        button({ label: t.label, icon: t.icon, iconOnly: true, shortcut: t.key, active: this.ed.tool === t.id, onClick: () => this.setTool(t.id) }),
       ),
-      el('span', { class: 'sep' }),
-      this.button('PP', () => {
-        this.pixelPerfect = !this.pixelPerfect;
-        this.renderChrome();
-      }, { active: this.pixelPerfect, title: 'ピクセルパーフェクト（角の二重ドットを自動で抜く）' }),
-      this.button('#', () => {
-        this.showGrid = !this.showGrid;
-        this.renderChrome();
-        this.redraw();
-      }, { active: this.showGrid, title: 'グリッド' }),
-      this.button('⤢', () => {
-        this.fit();
-        this.redraw();
-      }, { title: '全体表示' }),
-      this.button('…', () => this.toggleSheet('menu'), { active: this.sheetName === 'menu', title: 'メニュー' }),
     );
   }
 
-  private renderBottom(): void {
-    const bar = document.getElementById('bottombar')!;
-    const strip = el('div', { class: 'palette' });
-    this.doc.palette.forEach((rgb, i) => {
-      const sw = el('button', { type: 'button', class: 'swatch', title: hex(rgb) });
-      sw.style.background = hex(rgb);
-      if (i === this.colorSlot) sw.classList.add('selected');
-      sw.addEventListener('click', () => {
-        this.colorSlot = i;
-        if (this.tool === 'eraser' || this.tool === 'picker') this.tool = 'pen';
-        this.renderChrome();
+  private setTool(t: Tool): void {
+    this.ed.tool = t;
+    this.ed.emit('ui');
+    this.canvas.invalidate(false);
+  }
+
+  /** 選んでいるツールの設定 */
+  private renderOptions(): void {
+    const ed = this.ed;
+    const tool = TOOLS.find((t) => t.id === ed.tool)!;
+    const items: Node[] = [el('span', { class: 'opt-title' }, tool.label)];
+    const set = (fn: () => void) => () => {
+      fn();
+      ed.emit('ui');
+    };
+    if (['pencil', 'eraser', 'shade', 'line'].includes(ed.tool)) {
+      const input = el('input', { type: 'range', min: '1', max: '16', value: `${ed.brushSize}`, 'aria-label': 'ブラシの大きさ' });
+      const out = el('output', {}, `${ed.brushSize}px`);
+      input.addEventListener('input', () => {
+        ed.brushSize = Number(input.value);
+        out.textContent = `${ed.brushSize}px`;
       });
-      strip.append(sw);
-    });
-    bar.replaceChildren(
-      strip,
+      input.addEventListener('change', () => ed.emit('ui'));
+      items.push(el('label', { class: 'opt size' }, el('span', {}, '大きさ'), input, out));
+    }
+    if (ed.tool === 'pencil') {
+      items.push(button({ label: 'ピクセルパーフェクト', icon: 'pixelPerfect', active: ed.pixelPerfect, onClick: () => this.toggle('pixelPerfect') }));
+    }
+    if (ed.tool === 'shade') {
+      items.push(
+        el(
+          'div',
+          { class: 'seg' },
+          button({ label: '暗く', active: ed.shadeDir === 'darker', onClick: set(() => (ed.shadeDir = 'darker')) }),
+          button({ label: '明るく', active: ed.shadeDir === 'lighter', onClick: set(() => (ed.shadeDir = 'lighter')) }),
+        ),
+        el('span', { class: 'hint' }, 'なぞった色をパレットのランプに沿って1段ずつ変える'),
+      );
+    }
+    if (ed.tool === 'rect' || ed.tool === 'ellipse') {
+      items.push(
+        el(
+          'div',
+          { class: 'seg' },
+          button({ label: '輪郭', active: !ed.shapeFilled, onClick: set(() => (ed.shapeFilled = false)) }),
+          button({ label: '塗り', active: ed.shapeFilled, onClick: set(() => (ed.shapeFilled = true)) }),
+        ),
+      );
+    }
+    if (ed.tool === 'fill') {
+      items.push(
+        el(
+          'div',
+          { class: 'seg' },
+          button({ label: 'つながった範囲', active: ed.fillContiguous, onClick: set(() => (ed.fillContiguous = true)) }),
+          button({ label: '同じ色すべて', active: !ed.fillContiguous, onClick: set(() => (ed.fillContiguous = false)) }),
+        ),
+      );
+    }
+    if (ed.tool === 'select' || ed.selection) {
+      items.push(
+        el(
+          'div',
+          { class: 'group' },
+          button({ label: '左右反転', icon: 'flipH', iconOnly: true, shortcut: 'Shift+H', onClick: () => ed.flip('h') }),
+          button({ label: '上下反転', icon: 'flipV', iconOnly: true, shortcut: 'Shift+V', onClick: () => ed.flip('v') }),
+          button({ label: '90度回転', icon: 'rotate', iconOnly: true, shortcut: 'R', onClick: () => ed.rotate90() }),
+          button({ label: 'コピー', icon: 'copy', iconOnly: true, shortcut: `${MOD}C`, onClick: () => (ed.copy(), toast('コピーした')) }),
+          button({ label: '貼り付け', icon: 'download', iconOnly: true, shortcut: `${MOD}V`, disabled: !ed.clipboard, onClick: () => ed.paste() }),
+          button({ label: '消去', icon: 'trash', iconOnly: true, shortcut: 'Delete', onClick: () => ed.clearSelection() }),
+          button({ label: ed.selection ? '選択解除' : 'すべて選択', onClick: () => (ed.selection ? ed.deselect() : ed.selectAll()) }),
+        ),
+      );
+    }
+    if (ed.tool !== 'picker' && ed.tool !== 'select') {
+      items.push(
+        el(
+          'div',
+          { class: 'group' },
+          button({ label: '左右対称', icon: 'symX', iconOnly: true, active: ed.symmetry.x, onClick: set(() => (ed.symmetry.x = !ed.symmetry.x)) }),
+          button({ label: '上下対称', icon: 'symY', iconOnly: true, active: ed.symmetry.y, onClick: set(() => (ed.symmetry.y = !ed.symmetry.y)) }),
+        ),
+      );
+    }
+    this.parts.opts.replaceChildren(...items);
+  }
+
+  // ---------- 色のパネル ----------
+
+  private renderSide(): void {
+    this.parts.side.replaceChildren(
       el(
         'div',
-        { class: 'tabs' },
-        this.button('色', () => this.toggleSheet('color'), { active: this.sheetName === 'color' }),
-        this.button('ランプ', () => this.toggleSheet('ramp'), { active: this.sheetName === 'ramp' }),
-        this.button('診断', () => this.toggleSheet('diagnose'), { active: this.sheetName === 'diagnose' }),
-        this.button('レイヤー', () => this.toggleSheet('layers'), { active: this.sheetName === 'layers' }),
+        { class: 'sheet-grip' },
+        el('span', {}, '色'),
+        button({ label: '閉じる', icon: 'close', iconOnly: true, onClick: () => this.setSheet(false) }),
       ),
+      this.colorSection(),
+      this.paletteSection(),
+      this.rampSection(),
+      this.checkSection(),
     );
   }
 
-  private toggleSheet(name: string): void {
-    this.sheetName = this.sheetName === name ? '' : name;
-    this.sheet.hidden = !this.sheetName;
-    this.renderChrome();
+  private setSheet(open: boolean): void {
+    this.sheetOpen = open;
+    this.render();
   }
 
-  private renderSheet(): void {
-    const s = this.sheet;
-    switch (this.sheetName) {
-      case 'color':
-        return s.replaceChildren(...this.colorSheet());
-      case 'ramp':
-        return s.replaceChildren(...this.rampSheet());
-      case 'diagnose':
-        return s.replaceChildren(...this.diagnoseSheet());
-      case 'layers':
-        return s.replaceChildren(...this.layerSheet());
-      case 'menu':
-        return s.replaceChildren(...this.menuSheet());
-    }
-  }
-
-  private colorSheet(): Node[] {
-    const slot = this.colorSlot;
-    const current = this.doc.palette[slot];
-    const input = el('input', { type: 'color', value: hex(current) });
-    const text = el('input', { type: 'text', value: hex(current), inputmode: 'text', size: '8' });
-    const apply = (v: string) => {
-      let rgb: number;
-      try {
-        rgb = parseHex(v);
-      } catch {
-        return;
-      }
-      const before = this.doc.palette[slot];
-      if (rgb !== before) this.session.commit({ kind: 'setPaletteColor', slot, before, after: rgb });
+  private currentChips(openSheet: boolean): HTMLElement {
+    const ed = this.ed;
+    const chip = (slot: number, cls: string, label: string) => {
+      const b = el('button', { type: 'button', class: `chip ${cls}`, title: label, 'aria-label': label });
+      b.style.background = hex(ed.doc.palette[slot]);
+      if (openSheet) b.addEventListener('click', () => this.setSheet(!this.sheetOpen));
+      else if (cls === 'secondary') b.addEventListener('click', () => ed.swapColors());
+      return b;
     };
-    input.addEventListener('change', () => apply(input.value));
-    text.addEventListener('change', () => apply(text.value));
-    return [
-      el('h2', {}, `スロット ${slot + 1} の色`),
-      el('p', { class: 'hint' }, 'パレットの色を変えると、その色で描いたところが全部変わる（非破壊）。'),
-      el('div', { class: 'row' }, input, text),
-    ];
+    return el(
+      'div',
+      { class: 'chips' },
+      chip(ed.secondary, 'secondary', `サブの色（スロット ${ed.secondary + 1}）`),
+      chip(ed.primary, 'primary', `メインの色（スロット ${ed.primary + 1}）`),
+    );
   }
 
-  private rampSheet(): Node[] {
-    const base = this.doc.palette[this.colorSlot];
-    const ramp = generateRamp(base, this.rampOpts);
-    const preview = el('div', { class: 'ramp' });
-    for (const c of ramp) {
-      const sw = el('span', { class: 'swatch big', title: hex(c) });
-      sw.style.background = hex(c);
-      if (c === base) sw.classList.add('base');
-      preview.append(sw);
+  /** OKLCH のスライダーで、メインの色のスロットを直接編集する */
+  private colorSection(): HTMLElement {
+    const ed = this.ed;
+    const slot = ed.primary;
+    const original = ed.doc.palette[slot];
+    let lch: Lch = labToLch(rgbToOklab(original));
+    const hexInput = el('input', { type: 'text', class: 'hex', value: hex(original), 'aria-label': '16進数の色', spellcheck: 'false' });
+    const sliders: { key: keyof Lch; label: string; min: number; max: number; step: number; input?: HTMLInputElement; out?: HTMLElement }[] = [
+      { key: 'L', label: '明るさ', min: 0, max: 1, step: 0.005 },
+      { key: 'C', label: '鮮やかさ', min: 0, max: 0.37, step: 0.002 },
+      { key: 'h', label: '色相', min: 0, max: 360, step: 1 },
+    ];
+    const paint = () => {
+      const rgb = lchToRgbClamped(lch);
+      hexInput.value = hex(rgb);
+      for (const s of sliders) {
+        const stops: string[] = [];
+        for (let i = 0; i <= 12; i++) stops.push(hex(lchToRgbClamped({ ...lch, [s.key]: s.min + ((s.max - s.min) * i) / 12 })));
+        s.input!.style.setProperty('--track', `linear-gradient(to right, ${stops.join(',')})`);
+        s.out!.textContent = s.key === 'h' ? `${Math.round(lch.h)}°` : lch[s.key].toFixed(2);
+      }
+      return rgb;
+    };
+    // 動かしている間は見た目だけ変え、離したときに1つの操作として記録する
+    const live = () => {
+      const rgb = paint();
+      ed.doc.palette[slot] = rgb;
+      this.canvas.invalidate();
+      this.updateSwatches();
+    };
+    const commit = () => {
+      const rgb = ed.doc.palette[slot];
+      ed.doc.palette[slot] = original;
+      ed.setPaletteColor(slot, rgb, original);
+    };
+    const rows = sliders.map((s) => {
+      s.input = el('input', { type: 'range', class: 'gradient', min: `${s.min}`, max: `${s.max}`, step: `${s.step}`, value: `${lch[s.key]}`, 'aria-label': s.label });
+      s.out = el('output', {});
+      s.input.addEventListener('input', () => {
+        lch = { ...lch, [s.key]: Number(s.input!.value) };
+        live();
+      });
+      s.input.addEventListener('change', commit);
+      return el('label', { class: 'slider-row' }, el('span', {}, s.label), s.input, s.out);
+    });
+    hexInput.addEventListener('change', () => {
+      try {
+        ed.setPaletteColor(slot, parseHex(hexInput.value), original);
+      } catch {
+        hexInput.value = hex(original);
+        toast('#rrggbb の形で入力してね');
+      }
+    });
+    paint();
+    return el(
+      'section',
+      { class: 'panel color' },
+      el(
+        'div',
+        { class: 'color-head' },
+        this.currentChips(false),
+        el('div', { class: 'color-meta' }, el('span', { class: 'slot-no' }, `スロット ${slot + 1}`), hexInput),
+        button({ label: 'メインとサブを入れ替え', icon: 'swap', iconOnly: true, shortcut: 'X', onClick: () => ed.swapColors() }),
+      ),
+      ...rows,
+    );
+  }
+
+  private updateSwatches(): void {
+    const pal = this.ed.doc.palette;
+    this.swatchEls.forEach((s) => (s.style.background = hex(pal[Number(s.dataset.slot)])));
+    this.root.querySelectorAll<HTMLElement>('.chip.primary').forEach((c) => (c.style.background = hex(pal[this.ed.primary])));
+  }
+
+  private swatch(i: number, cls = 'swatch'): HTMLButtonElement {
+    const ed = this.ed;
+    const rgb = ed.doc.palette[i];
+    const sw = el('button', { type: 'button', class: cls, role: 'option', 'data-slot': `${i}`, title: `${i + 1}: ${hex(rgb)}`, 'aria-label': `スロット ${i + 1} ${hex(rgb)}` });
+    sw.style.background = hex(rgb);
+    if (i === ed.primary) {
+      sw.classList.add('is-primary');
+      sw.setAttribute('aria-selected', 'true');
     }
+    if (i === ed.secondary) sw.classList.add('is-secondary');
+    sw.addEventListener('click', () => ed.setColor(i));
+    onSecondary(sw, () => ed.setColor(i, 'secondary'));
+    this.swatchEls.push(sw);
+    return sw;
+  }
+
+  private paletteSection(): HTMLElement {
+    const ed = this.ed;
+    this.swatchEls = [];
+    const grid = el('div', { class: 'palette-grid', role: 'listbox', 'aria-label': 'パレット' }, ...ed.doc.palette.map((_, i) => this.swatch(i)));
+    const left = button({ label: 'メインの色を左へ', iconOnly: true, className: 'text-btn', onClick: () => ed.moveColor(ed.primary, ed.primary - 1) });
+    left.textContent = '←';
+    const right = button({ label: 'メインの色を右へ', iconOnly: true, className: 'text-btn', onClick: () => ed.moveColor(ed.primary, ed.primary + 1) });
+    right.textContent = '→';
+    return el(
+      'section',
+      { class: 'panel' },
+      el(
+        'div',
+        { class: 'panel-head' },
+        el('h2', {}, 'パレット', el('small', {}, `${ed.doc.palette.length}色`)),
+        el(
+          'div',
+          { class: 'group' },
+          left,
+          right,
+          button({ label: 'メインの色を複製して追加', icon: 'plus', iconOnly: true, onClick: () => ed.addColors([ed.doc.palette[ed.primary]]) }),
+          button({ label: 'メインの色を削除（使っている所は近い色に置き換え）', icon: 'trash', iconOnly: true, onClick: () => ed.removeColor(ed.primary) }),
+        ),
+      ),
+      grid,
+      el('p', { class: 'hint' }, 'タップでメイン、右クリック・長押しでサブ。'),
+    );
+  }
+
+  private rampSection(): HTMLElement {
+    const ed = this.ed;
+    const base = ed.doc.palette[ed.primary];
+    const preview = el('div', { class: 'ramp' });
+    const paint = () => {
+      const ramp = generateRamp(base, this.rampOpts);
+      preview.replaceChildren(
+        ...ramp.map((c) => {
+          const s = el('span', { class: c === base ? 'ramp-cell base' : 'ramp-cell', title: hex(c) });
+          s.style.background = hex(c);
+          return s;
+        }),
+      );
+      return ramp;
+    };
     const slider = (label: string, key: keyof RampOptions, min: number, max: number, step: number) => {
-      const input = el('input', { type: 'range', min: `${min}`, max: `${max}`, step: `${step}`, value: `${this.rampOpts[key]}` });
+      const input = el('input', { type: 'range', min: `${min}`, max: `${max}`, step: `${step}`, value: `${this.rampOpts[key]}`, 'aria-label': label });
       const out = el('output', {}, `${this.rampOpts[key]}`);
       input.addEventListener('input', () => {
         this.rampOpts = { ...this.rampOpts, [key]: Number(input.value) };
-        this.renderSheet();
+        out.textContent = `${this.rampOpts[key]}`;
+        paint();
       });
-      return el('label', { class: 'slider' }, el('span', {}, label), input, out);
+      return el('label', { class: 'slider-row' }, el('span', {}, label), input, out);
     };
-    return [
-      el('h2', {}, 'ランプ生成'),
-      el('p', { class: 'hint' }, '選択中の色をベースに、影は青紫、ハイライトは黄の方向へ色相をずらした段階色を作る。'),
+    paint();
+    return el(
+      'details',
+      { class: 'panel', open: '' },
+      el('summary', {}, el('h2', {}, 'ランプを作る')),
+      el('p', { class: 'hint' }, 'メインの色から、影は青紫・光は黄の方向へ色相をずらした段階色を作る。'),
       preview,
       slider('段数', 'steps', 2, 9, 1),
-      slider('明度の幅', 'lightnessSpan', 0.05, 0.5, 0.01),
-      slider('色相ずらし', 'hueShift', 0, 60, 1),
+      slider('明るさの幅', 'lightnessSpan', 0.05, 0.5, 0.01),
+      slider('色相のずれ', 'hueShift', 0, 60, 1),
       slider('彩度の落とし', 'chromaFalloff', 0, 1, 0.05),
       el(
         'div',
         { class: 'row' },
-        this.button('パレットに追加', () => {
-          const colors = ramp.filter((c) => c !== base);
-          if (colors.length) this.session.commit({ kind: 'appendPaletteColors', colors });
-        }),
-        this.button('初期値に戻す', () => {
-          this.rampOpts = { ...defaultRampOptions };
-          this.renderSheet();
-        }),
+        button({ label: 'パレットに追加', className: 'primary', onClick: () => ed.addColors(paint().filter((c) => c !== base)) }),
+        button({ label: '初期値に戻す', onClick: () => ((this.rampOpts = { ...defaultRampOptions }), this.renderSide()) }),
       ),
-    ];
+    );
   }
 
-  private diagnoseSheet(): Node[] {
-    const issues = diagnose(this.doc);
+  private checkSection(): HTMLElement {
+    const ed = this.ed;
+    const issues = diagnose(ed.doc);
+    const dups = issues.filter((i) => i.kind === 'nearDuplicate');
+    const unused = issues.filter((i) => i.kind === 'unused').length;
+    const cel = ed.doc.cels.get(celKey(ed.layerId, ed.frameId));
+    const aaCount = cel ? suggestAa(cel, ed.doc.width, ed.doc.height, ed.doc.palette).length : 0;
     const sw = (slot: number) => {
-      const b = el('button', { type: 'button', class: 'swatch', title: `スロット ${slot + 1}` });
-      b.style.background = hex(this.doc.palette[slot]);
-      b.addEventListener('click', () => {
-        this.colorSlot = slot;
-        this.renderChrome();
+      const b = el('button', { type: 'button', class: 'swatch small', title: `スロット ${slot + 1}` });
+      b.style.background = hex(ed.doc.palette[slot]);
+      b.addEventListener('click', () => ed.setColor(slot));
+      return b;
+    };
+    return el(
+      'details',
+      { class: 'panel', open: '' },
+      el('summary', {}, el('h2', {}, 'AAとパレットのチェック')),
+      el(
+        'div',
+        { class: 'aa-row' },
+        el('div', {}, el('strong', {}, 'AAアシスト'), el('span', { class: 'beta' }, 'β'), el('p', { class: 'hint' }, `いまのセルで段差をなめらかにできる場所: ${aaCount}か所`)),
+        ed.aa.length
+          ? el(
+              'div',
+              { class: 'group' },
+              button({ label: `${ed.aa.length}か所に置く`, className: 'primary', onClick: () => ed.applyAa() }),
+              button({ label: 'やめる', onClick: () => ed.clearAa() }),
+            )
+          : button({ label: '提案を見る', icon: 'sparkle', disabled: aaCount === 0, onClick: () => ed.runAa() }),
+      ),
+      el('h3', {}, `見分けにくい色の組: ${dups.length}`),
+      ...dups.slice(0, 6).map((d) =>
+        d.kind === 'nearDuplicate'
+          ? el('div', { class: 'row' }, sw(d.slots[0]), sw(d.slots[1]), button({ label: '1色にまとめる', onClick: () => ed.mergeColors(d.slots[0], d.slots[1]) }))
+          : el('span'),
+      ),
+      el('p', { class: 'hint' }, `まだ使っていない色: ${unused}色`),
+    );
+  }
+
+  // ---------- タイムライン ----------
+
+  private renderTimeline(): void {
+    const ed = this.ed;
+    const doc = ed.doc;
+    const fi = ed.frameIndex;
+    const frame = doc.frames[fi];
+    const dur = el('input', { type: 'number', min: '10', max: '10000', step: '10', value: `${frame.duration}`, 'aria-label': 'フレームの長さ（ミリ秒）' });
+    dur.addEventListener('change', () => ed.setFrameDuration(Number(dur.value)));
+    const back = button({ label: 'フレームを前へ移動', iconOnly: true, className: 'text-btn', disabled: fi === 0, onClick: () => ed.moveFrame(-1) });
+    back.textContent = '◂';
+    const fwd = button({ label: 'フレームを後ろへ移動', iconOnly: true, className: 'text-btn', disabled: fi === doc.frames.length - 1, onClick: () => ed.moveFrame(1) });
+    fwd.textContent = '▸';
+
+    const head = el(
+      'div',
+      { class: 'tl-head' },
+      button({ label: ed.timelineOpen ? 'タイムラインをたたむ' : 'タイムラインを開く', icon: 'film', iconOnly: true, active: ed.timelineOpen, onClick: () => this.toggle('timelineOpen') }),
+      el('span', { class: 'tl-pos' }, `${fi + 1}/${doc.frames.length}`),
+      el(
+        'div',
+        { class: 'group transport' },
+        button({ label: '前のフレーム', icon: 'prev', iconOnly: true, shortcut: ',', onClick: () => ed.gotoFrame(-1) }),
+        button({ label: ed.playing ? '停止' : '再生', icon: ed.playing ? 'pause' : 'play', iconOnly: true, active: ed.playing, shortcut: 'Enter', className: 'play', onClick: () => ed.togglePlay() }),
+        button({ label: '次のフレーム', icon: 'next', iconOnly: true, shortcut: '.', onClick: () => ed.gotoFrame(1) }),
+      ),
+      el(
+        'div',
+        { class: 'group' },
+        button({ label: 'フレームを複製', icon: 'copy', iconOnly: true, shortcut: 'Alt+N', onClick: () => ed.addFrame(true) }),
+        button({ label: '空のフレームを追加', icon: 'plus', iconOnly: true, onClick: () => ed.addFrame(false) }),
+        button({ label: 'フレームを削除', icon: 'trash', iconOnly: true, disabled: doc.frames.length <= 1, onClick: () => ed.removeFrame() }),
+        back,
+        fwd,
+      ),
+      el('label', { class: 'dur', title: 'このフレームの長さ' }, dur, el('span', {}, 'ms')),
+    );
+
+    if (!ed.timelineOpen) {
+      this.parts.time.replaceChildren(head);
+      return;
+    }
+
+    // 行 = レイヤー（上が手前）、列 = フレーム
+    const up = button({ label: 'レイヤーを上へ', iconOnly: true, className: 'text-btn', onClick: () => ed.moveLayer(1) });
+    up.textContent = '▴';
+    const down = button({ label: 'レイヤーを下へ', iconOnly: true, className: 'text-btn', onClick: () => ed.moveLayer(-1) });
+    down.textContent = '▾';
+    const grid = el('div', { class: 'tl-grid' });
+    grid.style.setProperty('--frames', `${doc.frames.length}`);
+    grid.append(
+      el(
+        'div',
+        { class: 'tl-corner' },
+        button({ label: 'レイヤーを追加', icon: 'plus', iconOnly: true, shortcut: 'Shift+N', onClick: () => ed.addLayer() }),
+        button({ label: 'レイヤーを複製', icon: 'copy', iconOnly: true, onClick: () => ed.duplicateLayer() }),
+        button({ label: 'レイヤーを削除', icon: 'trash', iconOnly: true, disabled: doc.layers.length <= 1, onClick: () => ed.removeLayer() }),
+        up,
+        down,
+      ),
+    );
+    doc.frames.forEach((f, i) => {
+      const h = el('button', { type: 'button', class: i === fi ? 'tl-frame current' : 'tl-frame', title: `${f.duration}ms` }, `${i + 1}`);
+      h.addEventListener('click', () => ed.selectCel(ed.layerId, f.id));
+      grid.append(h);
+    });
+    for (const layer of [...doc.layers].reverse()) {
+      const isActive = layer.id === ed.layerId;
+      const name = el('button', { type: 'button', class: 'tl-name', title: 'ダブルクリック・長押しで名前を変更' }, layer.name);
+      name.addEventListener('click', () => ed.selectCel(layer.id, ed.frameId));
+      name.addEventListener('dblclick', () => this.renameLayer(layer.id, layer.name));
+      onSecondary(name, () => this.renameLayer(layer.id, layer.name));
+      grid.append(
+        el(
+          'div',
+          { class: isActive ? 'tl-layer active' : 'tl-layer' },
+          button({ label: layer.visible ? '隠す' : '表示する', icon: layer.visible ? 'eye' : 'eyeOff', iconOnly: true, onClick: () => ed.toggleLayer(layer.id) }),
+          name,
+        ),
+      );
+      doc.frames.forEach((f, i) => {
+        const cel = doc.cels.get(celKey(layer.id, f.id));
+        const cls = ['tl-cel'];
+        if (f.id === ed.frameId) cls.push('col');
+        if (isActive) cls.push('row');
+        if (isActive && f.id === ed.frameId) cls.push('current');
+        if (!layer.visible) cls.push('hidden-layer');
+        const cell = el('button', { type: 'button', class: cls.join(' '), 'aria-label': `${layer.name} フレーム${i + 1}` });
+        if (cel && cel.some((v) => v)) {
+          const c = el('canvas', {});
+          drawCelThumb(c, doc, cel);
+          cell.append(c);
+        }
+        cell.addEventListener('click', () => ed.selectCel(layer.id, f.id));
+        grid.append(cell);
+      });
+    }
+    const scroll = el('div', { class: 'tl-scroll' }, grid);
+    this.parts.time.replaceChildren(head, scroll);
+    const cur = grid.querySelector<HTMLElement>('.tl-frame.current');
+    if (cur) requestAnimationFrame(() => cur.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+  }
+
+  private renameLayer(id: string, current: string): void {
+    const input = el('input', { type: 'text', value: current, 'aria-label': 'レイヤー名' });
+    dialog('レイヤー名を変える', [input], [
+      { label: 'キャンセル', onClick: () => {} },
+      { label: '変える', primary: true, onClick: () => this.ed.renameLayer(id, input.value.trim()) },
+    ]);
+  }
+
+  // ---------- スマホ用: 下のパレット帯 ----------
+
+  private renderStrip(): void {
+    const ed = this.ed;
+    const row = el('div', { class: 'strip-swatches', role: 'listbox', 'aria-label': 'パレット' }, ...ed.doc.palette.map((_, i) => this.swatch(i)));
+    this.parts.strip.replaceChildren(
+      this.currentChips(true),
+      row,
+      button({ label: '色のパネル', icon: 'palette', iconOnly: true, active: this.sheetOpen, onClick: () => this.setSheet(!this.sheetOpen) }),
+    );
+    const sel = row.querySelector<HTMLElement>('.is-primary');
+    if (sel) requestAnimationFrame(() => sel.scrollIntoView({ block: 'nearest', inline: 'nearest' }));
+  }
+
+  // ---------- ファイル ----------
+
+  private fileMenu(anchor: HTMLElement): void {
+    const ed = this.ed;
+    document.querySelector('.menu')?.remove();
+    const close = () => menu.remove();
+    const item = (label: string, ic: IconName, fn: () => void | Promise<void>, hint?: string) => {
+      const b = el('button', { type: 'button', class: 'menu-item', role: 'menuitem' }, icon(ic), el('span', {}, label), hint ? el('kbd', {}, hint) : null);
+      b.addEventListener('click', async () => {
+        close();
+        try {
+          await fn();
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err));
+        }
       });
       return b;
     };
-    const dups = issues.filter((i) => i.kind === 'nearDuplicate');
-    const unused = issues.filter((i) => i.kind === 'unused');
-    return [
-      el('h2', {}, 'パレット診断'),
-      el('h3', {}, `似すぎている色（${dups.length}組）`),
-      ...(dups.length
-        ? dups.map((d) =>
-            d.kind === 'nearDuplicate'
-              ? el('div', { class: 'row' }, sw(d.slots[0]), sw(d.slots[1]), el('span', { class: 'hint' }, `差 ${d.distance.toFixed(3)}`))
-              : el('span'),
-          )
-        : [el('p', { class: 'hint' }, 'なし')]),
-      el('h3', {}, `まだ使っていない色（${unused.length}色）`),
-      el('div', { class: 'row wrap' }, ...unused.map((u) => (u.kind === 'unused' ? sw(u.slot) : el('span')))),
-    ];
-  }
-
-  private layerSheet(): Node[] {
-    const list = el('ul', { class: 'layers' });
-    [...this.doc.layers].reverse().forEach((layer) => {
-      const li = el('li', {});
-      if (layer.id === this.layerId) li.classList.add('active');
-      const vis = this.button(layer.visible ? '👁' : '—', () =>
-        this.session.commit({ kind: 'updateLayer', layerId: layer.id, before: { visible: layer.visible }, after: { visible: !layer.visible } }),
-      );
-      const name = el('button', { type: 'button', class: 'name' }, layer.name);
-      name.addEventListener('click', () => {
-        this.layerId = layer.id;
-        this.renderChrome();
-      });
-      name.addEventListener('dblclick', () => {
-        const n = prompt('レイヤー名', layer.name);
-        if (n && n !== layer.name)
-          this.session.commit({ kind: 'updateLayer', layerId: layer.id, before: { name: layer.name }, after: { name: n } });
-      });
-      li.append(vis, name);
-      list.append(li);
+    const menu = el(
+      'div',
+      { class: 'menu', role: 'menu' },
+      item('新しく作る', 'plus', () => this.newDialog()),
+      item('開く', 'open', async () => {
+        const f = await pickFile('.dotcom,.json,application/json');
+        if (!f) return;
+        ed.setDoc(await readProject(f));
+        this.canvas.fit();
+      }),
+      item('保存する', 'download', () => saveBlob(projectBlob(ed.doc), 'dotcom.dotcom'), `${MOD}S`),
+      item('画像を取り込む', 'open', async () => {
+        const f = await pickFile('image/*');
+        if (!f) return;
+        ed.importImage(await readImage(f));
+        this.canvas.fit();
+        toast(`${ed.doc.palette.length}色のパレットで取り込んだ`);
+      }),
+      el('hr'),
+      item('PNGで書き出す', 'download', () => this.exportDialog('png')),
+      item('GIFアニメで書き出す', 'film', () => this.exportDialog('gif')),
+      item('スプライトシートで書き出す', 'palette2', () => this.exportDialog('sheet')),
+      el('hr'),
+      item('キャンバスのサイズ', 'fit', () => this.resizeDialog()),
+      item('ショートカット', 'menu', () => this.shortcutsDialog(), '?'),
+    );
+    document.body.append(menu);
+    const r = anchor.getBoundingClientRect();
+    menu.style.left = `${Math.max(8, r.left)}px`;
+    menu.style.top = `${r.bottom + 6}px`;
+    (menu.querySelector('button') as HTMLElement).focus();
+    const off = (e: Event) => {
+      if (e instanceof KeyboardEvent && e.key !== 'Escape') return;
+      if (e instanceof PointerEvent && menu.contains(e.target as Node)) return;
+      close();
+      window.removeEventListener('pointerdown', off, true);
+      window.removeEventListener('keydown', off, true);
+    };
+    setTimeout(() => {
+      window.addEventListener('pointerdown', off, true);
+      window.addEventListener('keydown', off, true);
     });
-    return [
-      el('h2', {}, 'レイヤー'),
-      list,
-      el(
-        'div',
-        { class: 'row' },
-        this.button('追加', () => {
-          const index = this.doc.layers.findIndex((l) => l.id === this.layerId) + 1;
-          const layer = { id: newId(), name: `レイヤー ${this.doc.layers.length + 1}`, visible: true };
-          this.layerId = layer.id;
-          this.session.commit({ kind: 'addLayer', layer, index });
-        }),
-        this.button('削除', () => {
-          if (this.doc.layers.length <= 1) return;
-          const index = this.doc.layers.findIndex((l) => l.id === this.layerId);
-          const layer = this.doc.layers[index];
-          this.layerId = this.doc.layers[index > 0 ? index - 1 : 1].id;
-          this.session.commit({ kind: 'removeLayer', layer: { ...layer }, index, cels: {} });
-        }, { disabled: this.doc.layers.length <= 1 }),
-      ),
-      el('p', { class: 'hint' }, '名前をダブルタップで変更。'),
-    ];
   }
 
-  private menuSheet(): Node[] {
-    return [
-      el('h2', {}, 'メニュー'),
-      el(
-        'div',
-        { class: 'row wrap' },
-        this.button('新規', () => this.newDocument()),
-        this.button('PNG ×1', () => void this.exportPng(1)),
-        this.button('PNG ×8', () => void this.exportPng(8)),
-      ),
-      el('p', { class: 'hint' }, `${this.doc.width}×${this.doc.height} ／ 操作 ${this.session.log.length} 件 ／ 自動保存（このブラウザ内）`),
-      el('p', { class: 'hint' }, '2本指タップで取り消し、3本指タップでやり直し。2本指でつまんで拡大・移動。'),
-    ];
+  private sizeInputs(w: number, h: number) {
+    const wi = el('input', { type: 'number', min: '1', max: '512', value: `${w}`, 'aria-label': '幅' });
+    const hi = el('input', { type: 'number', min: '1', max: '512', value: `${h}`, 'aria-label': '高さ' });
+    const read = () => ({
+      w: Math.max(1, Math.min(512, Math.round(Number(wi.value) || w))),
+      h: Math.max(1, Math.min(512, Math.round(Number(hi.value) || h))),
+    });
+    return { row: el('div', { class: 'size-row' }, wi, el('span', {}, '×'), hi, el('span', { class: 'hint' }, 'ドット')), read, wi, hi };
   }
 
-  /** 取り消しなどで消えたレイヤーや色を選んだままにしない */
-  private ensureValid(): void {
-    if (!this.doc.layers.some((l) => l.id === this.layerId)) this.layerId = this.doc.layers[this.doc.layers.length - 1].id;
-    if (this.colorSlot >= this.doc.palette.length) this.colorSlot = Math.max(0, this.doc.palette.length - 1);
+  private newDialog(): void {
+    const s = this.sizeInputs(this.ed.doc.width, this.ed.doc.height);
+    const presets = el(
+      'div',
+      { class: 'group wrap' },
+      ...[16, 24, 32, 48, 64, 128].map((n) => button({ label: `${n}×${n}`, onClick: () => ((s.wi.value = `${n}`), (s.hi.value = `${n}`)) })),
+    );
+    const keep = el('input', { type: 'checkbox', checked: '' });
+    dialog('新しく作る', [presets, s.row, el('label', { class: 'check' }, keep, el('span', {}, 'いまのパレットを使う'))], [
+      { label: 'キャンセル', onClick: () => {} },
+      {
+        label: '作る',
+        primary: true,
+        onClick: () => {
+          const { w, h } = s.read();
+          this.ed.newDocument(w, h, keep.checked);
+          this.canvas.fit();
+        },
+      },
+    ]);
+  }
+
+  private resizeDialog(): void {
+    const s = this.sizeInputs(this.ed.doc.width, this.ed.doc.height);
+    let anchor: [number, number] = [0.5, 0.5];
+    const grid = el('div', { class: 'anchor-grid', role: 'radiogroup', 'aria-label': '絵を寄せる位置' });
+    const paint = () =>
+      grid.querySelectorAll('button').forEach((b, i) => b.classList.toggle('active', (i % 3) / 2 === anchor[0] && Math.floor(i / 3) / 2 === anchor[1]));
+    for (let i = 0; i < 9; i++) {
+      const b = el('button', { type: 'button', 'aria-label': `位置 ${i + 1}` });
+      b.addEventListener('click', () => {
+        anchor = [(i % 3) / 2, Math.floor(i / 3) / 2];
+        paint();
+      });
+      grid.append(b);
+    }
+    paint();
+    dialog('キャンバスのサイズ', [s.row, el('p', { class: 'hint' }, '絵を寄せる位置'), grid], [
+      { label: 'キャンセル', onClick: () => {} },
+      {
+        label: '変える',
+        primary: true,
+        onClick: () => {
+          const { w, h } = s.read();
+          this.ed.resize(w, h, anchor[0], anchor[1]);
+          this.canvas.fit();
+        },
+      },
+    ]);
+  }
+
+  private exportDialog(kind: 'png' | 'gif' | 'sheet'): void {
+    const ed = this.ed;
+    let scale = kind === 'png' ? 8 : 4;
+    const scales = el('div', { class: 'seg' });
+    const paint = () => scales.replaceChildren(...[1, 2, 4, 8, 16].map((n) => button({ label: `×${n}`, active: scale === n, onClick: () => ((scale = n), paint()) })));
+    paint();
+    const titles = { png: 'PNGで書き出す', gif: 'GIFアニメで書き出す', sheet: 'スプライトシートで書き出す' };
+    dialog(titles[kind], [el('p', { class: 'hint' }, '拡大の倍率。ドットはぼかさずに拡大する。'), scales], [
+      { label: 'キャンセル', onClick: () => {} },
+      {
+        label: '書き出す',
+        primary: true,
+        onClick: () => {
+          const run = async () => {
+            if (kind === 'png') await saveBlob(await framePng(ed.doc, ed.frameId, scale), `dotcom-${ed.frameIndex + 1}.png`);
+            if (kind === 'gif') await saveBlob(animationGif(ed.doc, scale), 'dotcom.gif');
+            if (kind === 'sheet') await saveBlob(await spriteSheetPng(ed.doc, scale), 'dotcom-sheet.png');
+          };
+          run().catch((e) => toast(String(e)));
+        },
+      },
+    ]);
+  }
+
+  private shortcutsDialog(): void {
+    const rows: [string, string][] = [
+      ...TOOLS.map((t) => [t.label, t.key] as [string, string]),
+      ['取り消し / やり直し', `${MOD}Z / ${MOD}Shift+Z`],
+      ['メインとサブの色を入れ替え', 'X'],
+      ['ブラシを小さく / 大きく', '[ / ]'],
+      ['再生 / 停止', 'Enter'],
+      ['前 / 次のフレーム', ', / .'],
+      ['フレームを複製', 'Alt+N'],
+      ['レイヤーを追加', 'Shift+N'],
+      ['すべて選択 / 選択解除', `${MOD}A / ${MOD}D`],
+      ['コピー / 切り取り / 貼り付け', `${MOD}C / ${MOD}X / ${MOD}V`],
+      ['左右反転 / 上下反転 / 回転', 'Shift+H / Shift+V / R'],
+      ['全体を表示', '0'],
+      ['表示を動かす', 'Space+ドラッグ・中ボタン'],
+      ['拡大・縮小', 'ホイール・ピンチ'],
+      ['サブの色で描く', '右クリック'],
+    ];
+    dialog('ショートカット', [el('table', { class: 'keys' }, ...rows.map(([a, b]) => el('tr', {}, el('td', {}, a), el('td', {}, el('kbd', {}, b)))))], [
+      { label: '閉じる', primary: true, onClick: () => {} },
+    ]);
+  }
+
+  // ---------- キーボード ----------
+
+  private bindKeys(): void {
+    window.addEventListener('keydown', (e) => {
+      const target = e.target as HTMLElement;
+      if (target.closest('input, textarea, select') || document.querySelector('.modal-backdrop')) return;
+      const ed = this.ed;
+      const mod = e.ctrlKey || e.metaKey;
+      const k = e.key.toLowerCase();
+      const done = () => e.preventDefault();
+      if (mod) {
+        const map: Record<string, () => void> = {
+          z: () => (e.shiftKey ? ed.redo() : ed.undo()),
+          y: () => ed.redo(),
+          a: () => ed.selectAll(),
+          d: () => ed.deselect(),
+          c: () => ed.copy(),
+          x: () => ed.cut(),
+          v: () => ed.paste(),
+          s: () => void saveBlob(projectBlob(ed.doc), 'dotcom.dotcom'),
+          "'": () => this.toggle('showGrid'),
+        };
+        if (map[k]) {
+          map[k]();
+          done();
+        }
+        return;
+      }
+      if (e.altKey && k === 'n') return (ed.addFrame(true), done());
+      if (e.shiftKey && k === 'n') return (ed.addLayer(), done());
+      if (e.shiftKey && k === 'h') return (ed.flip('h'), done());
+      if (e.shiftKey && k === 'v') return (ed.flip('v'), done());
+      const tool = TOOLS.find((t) => t.key.toLowerCase() === k);
+      if (tool && !e.shiftKey && !e.altKey) return (this.setTool(tool.id), done());
+      switch (e.key) {
+        case 'x':
+          return (ed.swapColors(), done());
+        case '[':
+          ed.brushSize = Math.max(1, ed.brushSize - 1);
+          return (ed.emit('ui'), done());
+        case ']':
+          ed.brushSize = Math.min(16, ed.brushSize + 1);
+          return (ed.emit('ui'), done());
+        case 'Enter':
+          return (ed.togglePlay(), done());
+        case ',':
+          return (ed.gotoFrame(-1), done());
+        case '.':
+          return (ed.gotoFrame(1), done());
+        case 'r':
+          return (ed.rotate90(), done());
+        case 'Delete':
+        case 'Backspace':
+          return (ed.clearSelection(), done());
+        case 'Escape':
+          ed.clearAa();
+          return ed.deselect();
+        case '0':
+          return (this.canvas.fit(), done());
+        case 'F3':
+          return (this.toggle('onion'), done());
+        case '?':
+          return (this.shortcutsDialog(), done());
+      }
+    });
   }
 }

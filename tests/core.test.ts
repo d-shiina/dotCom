@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { createDoc, deserializeDoc, getCel, newId, serializeDoc } from '../src/core/document';
+import { captureContent, captureFrameCels, createDoc, deserializeDoc, getCel, newId, serializeDoc } from '../src/core/document';
+import { movePaletteSlot, removePaletteSlot, resizeCanvas } from '../src/core/transform';
 import { Session } from '../src/core/session';
 import { line, pushPixelPerfect, type Point } from '../src/core/stroke';
 import type { Op } from '../src/core/types';
@@ -84,5 +85,64 @@ describe('stroke', () => {
     const path: Point[] = [];
     for (const p of [[0, 0], [1, 0], [1, 1], [2, 1]] as Point[]) pushPixelPerfect(path, p);
     expect(path).toEqual([[0, 0], [1, 1], [2, 1]]);
+  });
+});
+
+describe('frames & content', () => {
+  it('フレームの複製・削除・取り消し', () => {
+    const doc = createDoc(2, 2, pal);
+    const s = new Session(doc, 'a');
+    const layerId = doc.layers[0].id;
+    const f0 = doc.frames[0].id;
+    s.commit({ kind: 'setPixels', layerId, frameId: f0, changes: [[0, 0, 0, 1]] });
+    const frame = { id: newId(), duration: 100 };
+    s.commit({ kind: 'addFrame', frame, index: 1, cels: captureFrameCels(doc, f0) });
+    expect(doc.frames).toHaveLength(2);
+    expect(getCel(doc, layerId, frame.id)[0]).toBe(1);
+    s.commit({ kind: 'removeFrame', frame, index: 1, cels: {} });
+    expect(doc.frames).toHaveLength(1);
+    s.undo();
+    expect(getCel(doc, layerId, frame.id)[0]).toBe(1);
+    s.commit({ kind: 'moveFrame', frameId: frame.id, from: 1, to: 0 });
+    expect(doc.frames[0].id).toBe(frame.id);
+    s.undo();
+    expect(doc.frames[1].id).toBe(frame.id);
+  });
+
+  it('キャンバスのリサイズと取り消し', () => {
+    const doc = createDoc(2, 2, pal);
+    const s = new Session(doc, 'a');
+    const layerId = doc.layers[0].id;
+    const frameId = doc.frames[0].id;
+    s.commit({ kind: 'setPixels', layerId, frameId, changes: [[1, 1, 0, 2]] });
+    const before = captureContent(doc);
+    s.commit({ kind: 'replaceContent', before, after: resizeCanvas(doc, 4, 4, 0, 0) });
+    expect(doc.width).toBe(4);
+    expect(getCel(doc, layerId, frameId)[1 * 4 + 1]).toBe(2);
+    s.undo();
+    expect(doc.width).toBe(2);
+    expect(getCel(doc, layerId, frameId)[3]).toBe(2);
+  });
+
+  it('パレットの色を削除すると近い色に置き換わる', () => {
+    const doc = createDoc(1, 1, [0x000000, 0xfefefe, 0xffffff]);
+    const s = new Session(doc, 'a');
+    const layerId = doc.layers[0].id;
+    const frameId = doc.frames[0].id;
+    s.commit({ kind: 'setPixels', layerId, frameId, changes: [[0, 0, 0, 2]] });
+    s.commit({ kind: 'replaceContent', before: captureContent(doc), after: removePaletteSlot(doc, 1) });
+    expect(doc.palette).toEqual([0x000000, 0xffffff]);
+    expect(getCel(doc, layerId, frameId)[0]).toBe(2);
+  });
+
+  it('パレットの並べ替えで絵は変わらない', () => {
+    const doc = createDoc(1, 1, [0x111111, 0x222222, 0x333333]);
+    const s = new Session(doc, 'a');
+    const layerId = doc.layers[0].id;
+    const frameId = doc.frames[0].id;
+    s.commit({ kind: 'setPixels', layerId, frameId, changes: [[0, 0, 0, 1]] });
+    s.commit({ kind: 'replaceContent', before: captureContent(doc), after: movePaletteSlot(doc, 0, 2) });
+    expect(doc.palette).toEqual([0x222222, 0x333333, 0x111111]);
+    expect(doc.palette[getCel(doc, layerId, frameId)[0] - 1]).toBe(0x111111);
   });
 });

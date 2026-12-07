@@ -1,7 +1,7 @@
 import { celKey, TRANSPARENT, type Doc, type Id } from '../core/types';
 
 export interface View {
-  /** 1ドットあたりの画面ピクセル数 */
+  /** 1ドットあたりの画面ピクセル数（CSSピクセル） */
   zoom: number;
   /** キャンバス左上の画面座標（CSSピクセル） */
   ox: number;
@@ -10,64 +10,90 @@ export interface View {
 
 export interface Preview {
   layerId: Id;
-  /** index(y*w+x) -> スロット番号 */
+  /** index(y*w+x) -> 値 */
   pixels: Map<number, number>;
 }
 
-/**
- * ドキュメントを合成して画面に描く。
- * 合成はドキュメント解像度のオフスクリーンで行い、拡大はブラウザに任せる（ぼかしなし）。
- */
+/** ドキュメント解像度のオフスクリーンキャンバス */
+class Layer2D {
+  canvas = document.createElement('canvas');
+  ctx = this.canvas.getContext('2d')!;
+  image = new ImageData(1, 1);
+
+  ensure(w: number, h: number): void {
+    if (this.canvas.width !== w || this.canvas.height !== h) {
+      this.canvas.width = w;
+      this.canvas.height = h;
+      this.image = new ImageData(w, h);
+    }
+  }
+}
+
+function composite(doc: Doc, frameId: Id, target: Layer2D, preview?: Preview, tint?: [number, number, number]): void {
+  target.ensure(doc.width, doc.height);
+  const data = target.image.data;
+  data.fill(0);
+  const n = doc.width * doc.height;
+  for (const layer of doc.layers) {
+    if (!layer.visible) continue;
+    const cel = doc.cels.get(celKey(layer.id, frameId));
+    const pv = preview && preview.layerId === layer.id ? preview.pixels : undefined;
+    if (!cel && !pv) continue;
+    for (let i = 0; i < n; i++) {
+      let v = cel ? cel[i] : TRANSPARENT;
+      if (pv) {
+        const p = pv.get(i);
+        if (p !== undefined) v = p;
+      }
+      const j = i * 4;
+      if (v === TRANSPARENT) {
+        // プレビューで消したところは、下のレイヤーが見えるよう何もしない
+        continue;
+      }
+      const rgb = doc.palette[v - 1];
+      if (rgb === undefined) continue;
+      if (tint) {
+        data[j] = tint[0];
+        data[j + 1] = tint[1];
+        data[j + 2] = tint[2];
+      } else {
+        data[j] = (rgb >> 16) & 255;
+        data[j + 1] = (rgb >> 8) & 255;
+        data[j + 2] = rgb & 255;
+      }
+      data[j + 3] = 255;
+    }
+  }
+  target.ctx.putImageData(target.image, 0, 0);
+}
+
 export class Renderer {
-  private off: HTMLCanvasElement;
-  private offCtx: CanvasRenderingContext2D;
-  private image: ImageData;
+  private main = new Layer2D();
+  private prev = new Layer2D();
+  private next = new Layer2D();
   private screen: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
+  private onionReady = false;
 
   constructor(screen: HTMLCanvasElement) {
     this.screen = screen;
     this.ctx = screen.getContext('2d')!;
-    this.off = document.createElement('canvas');
-    this.offCtx = this.off.getContext('2d')!;
-    this.image = new ImageData(1, 1);
   }
 
-  composite(doc: Doc, frameId: Id, preview?: Preview): void {
-    if (this.off.width !== doc.width || this.off.height !== doc.height) {
-      this.off.width = doc.width;
-      this.off.height = doc.height;
-      this.image = new ImageData(doc.width, doc.height);
+  composite(doc: Doc, frameId: Id, preview?: Preview, onion = false): void {
+    composite(doc, frameId, this.main, preview);
+    this.onionReady = false;
+    if (onion && doc.frames.length > 1) {
+      const i = doc.frames.findIndex((f) => f.id === frameId);
+      const n = doc.frames.length;
+      composite(doc, doc.frames[(i - 1 + n) % n].id, this.prev, undefined, [230, 70, 90]);
+      composite(doc, doc.frames[(i + 1) % n].id, this.next, undefined, [60, 140, 240]);
+      this.onionReady = true;
     }
-    const data = this.image.data;
-    data.fill(0);
-    const pal = doc.palette;
-    for (const layer of doc.layers) {
-      if (!layer.visible) continue;
-      const cel = doc.cels.get(celKey(layer.id, frameId));
-      const pv = preview && preview.layerId === layer.id ? preview.pixels : undefined;
-      if (!cel && !pv) continue;
-      const n = doc.width * doc.height;
-      for (let i = 0; i < n; i++) {
-        let v = cel ? cel[i] : TRANSPARENT;
-        if (pv) {
-          const p = pv.get(i);
-          if (p !== undefined) v = p;
-        }
-        if (v === TRANSPARENT) continue;
-        const rgb = pal[v - 1];
-        if (rgb === undefined) continue;
-        const j = i * 4;
-        data[j] = (rgb >> 16) & 255;
-        data[j + 1] = (rgb >> 8) & 255;
-        data[j + 2] = rgb & 255;
-        data[j + 3] = 255;
-      }
-    }
-    this.offCtx.putImageData(this.image, 0, 0);
   }
 
-  draw(doc: Doc, view: View, showGrid: boolean): void {
+  /** 画面のサイズに合わせて、描く準備をした context を返す */
+  begin(): CanvasRenderingContext2D {
     const dpr = window.devicePixelRatio || 1;
     const cw = this.screen.clientWidth;
     const ch = this.screen.clientHeight;
@@ -78,50 +104,95 @@ export class Renderer {
     const ctx = this.ctx;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, cw, ch);
+    return ctx;
+  }
 
+  drawDoc(doc: Doc, view: View, showGrid: boolean): void {
+    const ctx = this.ctx;
     const w = doc.width * view.zoom;
     const h = doc.height * view.zoom;
-    // 透明部分の市松模様
-    const cell = Math.max(4, view.zoom * 2);
+
+    // 影
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.fillRect(view.ox + 3, view.oy + 3, w, h);
+
+    // 透明部分の市松模様（ドット絵が読めるよう、ドット単位に合わせる）
+    const cell = view.zoom >= 8 ? view.zoom : Math.max(4, view.zoom * Math.ceil(8 / view.zoom));
     ctx.save();
     ctx.beginPath();
     ctx.rect(view.ox, view.oy, w, h);
     ctx.clip();
-    ctx.fillStyle = '#e6e6e6';
+    ctx.fillStyle = '#d9dbe0';
     ctx.fillRect(view.ox, view.oy, w, h);
-    ctx.fillStyle = '#cfcfcf';
+    ctx.fillStyle = '#c4c7ce';
     for (let y = 0; y * cell < h; y++) {
-      for (let x = (y % 2); x * cell < w; x += 2) {
-        ctx.fillRect(view.ox + x * cell, view.oy + y * cell, cell, cell);
-      }
+      for (let x = y % 2; x * cell < w; x += 2) ctx.fillRect(view.ox + x * cell, view.oy + y * cell, cell, cell);
     }
-    ctx.restore();
-
     ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(this.off, view.ox, view.oy, w, h);
+    if (this.onionReady) {
+      ctx.globalAlpha = 0.28;
+      ctx.drawImage(this.prev.canvas, view.ox, view.oy, w, h);
+      ctx.drawImage(this.next.canvas, view.ox, view.oy, w, h);
+      ctx.globalAlpha = 1;
+    }
+    ctx.drawImage(this.main.canvas, view.ox, view.oy, w, h);
 
-    if (showGrid && view.zoom >= 8) {
-      ctx.strokeStyle = 'rgba(0,0,0,0.12)';
+    if (showGrid && view.zoom >= 6) {
+      ctx.strokeStyle = 'rgba(20,22,30,0.14)';
       ctx.lineWidth = 1;
       ctx.beginPath();
-      for (let x = 0; x <= doc.width; x++) {
+      for (let x = 1; x < doc.width; x++) {
         const sx = Math.round(view.ox + x * view.zoom) + 0.5;
         ctx.moveTo(sx, view.oy);
         ctx.lineTo(sx, view.oy + h);
       }
-      for (let y = 0; y <= doc.height; y++) {
+      for (let y = 1; y < doc.height; y++) {
         const sy = Math.round(view.oy + y * view.zoom) + 0.5;
         ctx.moveTo(view.ox, sy);
         ctx.lineTo(view.ox + w, sy);
       }
       ctx.stroke();
+      // 8ドットごとの補助線
+      if (view.zoom >= 10) {
+        ctx.strokeStyle = 'rgba(20,22,30,0.28)';
+        ctx.beginPath();
+        for (let x = 8; x < doc.width; x += 8) {
+          const sx = Math.round(view.ox + x * view.zoom) + 0.5;
+          ctx.moveTo(sx, view.oy);
+          ctx.lineTo(sx, view.oy + h);
+        }
+        for (let y = 8; y < doc.height; y += 8) {
+          const sy = Math.round(view.oy + y * view.zoom) + 0.5;
+          ctx.moveTo(view.ox, sy);
+          ctx.lineTo(view.ox + w, sy);
+        }
+        ctx.stroke();
+      }
     }
-    ctx.strokeStyle = 'rgba(0,0,0,0.35)';
-    ctx.strokeRect(view.ox - 0.5, view.oy - 0.5, w + 1, h + 1);
+    ctx.restore();
   }
 
-  /** PNG用。ドキュメント解像度の合成結果を返す */
+  /** 合成済みの1枚（サムネイルやプレビュー用） */
   get canvas(): HTMLCanvasElement {
-    return this.off;
+    return this.main.canvas;
   }
+}
+
+/** タイムラインのサムネイル用に1セルを小さなキャンバスへ描く */
+export function drawCelThumb(target: HTMLCanvasElement, doc: Doc, cel: Uint8Array | undefined): void {
+  const ctx = target.getContext('2d')!;
+  target.width = doc.width;
+  target.height = doc.height;
+  if (!cel) return;
+  const img = ctx.createImageData(doc.width, doc.height);
+  for (let i = 0; i < cel.length; i++) {
+    const v = cel[i];
+    if (v === TRANSPARENT) continue;
+    const rgb = doc.palette[v - 1] ?? 0;
+    img.data[i * 4] = rgb >> 16;
+    img.data[i * 4 + 1] = (rgb >> 8) & 255;
+    img.data[i * 4 + 2] = rgb & 255;
+    img.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
 }

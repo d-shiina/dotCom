@@ -71,7 +71,37 @@ export type OpBody =
   /** 末尾に追加のみ（途中に挿入するとピクセルのスロット番号がずれるため） */
   | { kind: 'appendPaletteColors'; colors: Rgb[] }
   /** appendPaletteColors の逆操作。末尾から colors.length 個を外す */
-  | { kind: 'truncatePalette'; colors: Rgb[] };
+  | { kind: 'truncatePalette'; colors: Rgb[] }
+  | { kind: 'moveLayer'; layerId: Id; from: number; to: number }
+  | {
+      kind: 'addFrame';
+      frame: Frame;
+      index: number;
+      /** 複製や removeFrame の取り消し用。layerId -> base64 化したセル */
+      cels?: Record<Id, string>;
+    }
+  | {
+      kind: 'removeFrame';
+      frame: Frame;
+      index: number;
+      /** 復元用。Session が適用直前に詰める */
+      cels: Record<Id, string>;
+    }
+  | { kind: 'moveFrame'; frameId: Id; from: number; to: number }
+  | { kind: 'updateFrame'; frameId: Id; before: Partial<Frame>; after: Partial<Frame> }
+  /**
+   * キャンバスサイズ変更・パレットの並べ替えや削除・画像の取り込みなど、
+   * 全体に及ぶ変更。前後の中身をまるごと持つ（重いが確実に戻せる）。
+   */
+  | { kind: 'replaceContent'; before: ContentSnapshot; after: ContentSnapshot };
+
+export interface ContentSnapshot {
+  width: number;
+  height: number;
+  palette: Rgb[];
+  /** celKey -> base64 */
+  cels: Record<string, string>;
+}
 
 /**
  * 操作の封筒。作者と作者ごとの通し番号を持つので、
